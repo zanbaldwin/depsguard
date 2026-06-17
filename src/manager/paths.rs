@@ -281,6 +281,28 @@ pub fn pnpm_global_rc_from_cli(version: &str) -> Option<PathBuf> {
     parse_command_path(&output.stdout)
 }
 
+/// Ask Composer itself for its home directory (`$COMPOSER_HOME`) via
+/// `composer config -- home`. This is more authoritative than reconstructing the
+/// path from environment variables, since Composer applies its own resolution
+/// rules. Each Composer invocation (PATH binary, then project-local
+/// `composer.phar`) is tried in turn; stderr is ignored and only a non-empty
+/// stdout path is accepted. Returns `None` when none work, so the caller can
+/// fall back to env/XDG path resolution.
+pub fn composer_home_from_cli() -> Option<PathBuf> {
+    super::detect::composer_invocations()
+        .into_iter()
+        .find_map(composer_home_via)
+}
+
+/// Run `<cmd> config -- home` and return the trimmed stdout path on success.
+fn composer_home_via(mut cmd: Command) -> Option<PathBuf> {
+    let output = cmd.args(["config", "--", "home"]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_command_path(&output.stdout)
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────
 
 #[cfg(test)]

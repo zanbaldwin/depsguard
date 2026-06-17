@@ -51,7 +51,14 @@ use search::find_repo_configs;
 
 /// Scan a user-level package manager and return one or more config entries.
 pub fn scan_manager_infos(kind: ManagerKind) -> Vec<ManagerInfo> {
-    let Some(version) = detect_version(kind.name()) else {
+    // Composer may be a project-local `composer.phar` rather than a PATH binary,
+    // so it gets phar-aware detection; every other manager is a PATH command.
+    let detected = if kind == ManagerKind::Composer {
+        detect::detect_composer_version()
+    } else {
+        detect_version(kind.name())
+    };
+    let Some(version) = detected else {
         return Vec::new();
     };
     let home = home_dir();
@@ -83,6 +90,17 @@ pub fn scan_manager_infos(kind: ManagerKind) -> Vec<ManagerInfo> {
                 effective_config_key(kind),
                 read,
             )]
+        }
+        // Composer reports its own home via `composer config -- home`, which is
+        // more authoritative than env/XDG reconstruction; fall back to the
+        // heuristic path when the CLI is unavailable.
+        ManagerKind::Composer => {
+            if let Some(composer_home) = paths::composer_home_from_cli() {
+                vec![composer_home.join("config.json")]
+            } else {
+                let (cands, default_idx) = user_config_candidates(kind, &home, &appdata, os);
+                select_scan_paths(&cands, default_idx)
+            }
         }
         _ => {
             let (cands, default_idx) = user_config_candidates(kind, &home, &appdata, os);
