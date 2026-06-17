@@ -230,6 +230,15 @@ pub fn apply_fix(kind: ManagerKind, path: &Path, rec: &Recommendation) -> io::Re
             apply_yaml_fix(path, &rec.key, &rec.expected, quote)
         }
         ManagerKind::Yarn => apply_yaml_fix(path, &rec.key, &rec.expected, true),
+        // Composer keys are dotted under the JSON `config` object, e.g.
+        // "minimum-release-age.minimum-age" or "allow-plugins". Booleans are
+        // written bare; every other value as a JSON string.
+        ManagerKind::Composer => {
+            let mut key_path: Vec<&str> = vec!["config"];
+            key_path.extend(rec.key.split('.'));
+            let quote = rec.expected != "true" && rec.expected != "false";
+            apply_composer_json_fix(path, &key_path, &rec.expected, quote)
+        }
         ManagerKind::Renovate => apply_json_fix(path, &rec.key, &rec.expected),
         ManagerKind::Dependabot => apply_dependabot_fix(path, &rec.key, &rec.expected),
     }
@@ -486,6 +495,228 @@ fn apply_json_fix(path: &Path, key: &str, value: &str) -> io::Result<String> {
     }
     atomic_write(path, &output)?;
     Ok(target_line)
+}
+
+/// Set a nested key in a pretty-printed JSON config (a project `composer.json`
+/// or Composer's global `config.json`) addressed by key path, e.g.
+/// `["config", "minimum-release-age", "minimum-age"]`.
+///
+/// Preserves the rest of the document: it replaces an existing leaf value in
+/// place, or inserts the smallest missing object chain into the deepest existing
+/// ancestor (creating the `config` object under the root when absent, and the
+/// whole file when it does not exist yet). Uses 4-space indentation, matching
+/// Composer's own writer. Ancestors stored as inline objects (e.g. `"config": {}`
+/// on one line) are not edited — an error is returned rather than risk corrupting
+/// the file — but Composer always emits multiline objects, so this only affects
+/// unusual hand-authored input.
+fn apply_composer_json_fix(
+    path: &Path,
+    key_path: &[&str],
+    value: &str,
+    quote: bool,
+) -> io::Result<String> {
+    let formatted = if quote {
+        format!("\"{value}\"")
+    } else {
+        value.to_string()
+    };
+    let report = format!("{}: {formatted}", key_path.join("."));
+    let leaf = key_path[key_path.len() - 1];
+    let content = read_or_create(path)?;
+
+    // No file yet (or empty): write a fresh nested skeleton.
+    if content.trim().is_empty() {
+        let body = build_json_chain(key_path, &formatted, 4);
+        return write_json(path, &format!("{{\n{body}\n}}\n")).map(|()| report);
+    }
+
+    let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
+    let layout = scan_json_layout(&lines, key_path)?;
+
+    // The leaf already exists: replace its value, keeping indent and any comma.
+    if let Some(idx) = layout.leaf {
+        let indent: String = lines[idx]
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .collect();
+        let comma = if lines[idx].trim_end().ends_with(',') {
+            ","
+        } else {
+            ""
+        };
+        lines[idx] = format!("{indent}\"{leaf}\": {formatted}{comma}");
+        return write_json(path, &(lines.join("\n") + "\n")).map(|()| report);
+    }
+
+    // Insert the missing suffix chain into the deepest existing object.
+    let depth = layout.ancestor_spans.len();
+    let (close_idx, base_indent) = if depth == 0 {
+        layout.root_close.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "composer.json: no root object")
+        })?
+    } else {
+        let (_open, close, indent) = layout.ancestor_spans[depth - 1];
+        (close, indent)
+    };
+
+    // Give the object's current last child a trailing comma, unless it is empty.
+    for i in (0..close_idx).rev() {
+        let trimmed = lines[i].trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        if !trimmed.ends_with(',') && !trimmed.ends_with('{') && !trimmed.ends_with('[') {
+            lines[i] = format!("{},", lines[i].trim_end());
+        }
+        break;
+    }
+
+    let block = build_json_chain(&key_path[depth..], &formatted, base_indent + 4);
+    lines.insert(close_idx, block);
+    write_json(path, &(lines.join("\n") + "\n")).map(|()| report)
+}
+
+/// Build a nested `"k0": { "k1": { … leaf: value } }` block, each level indented
+/// four spaces deeper, starting at `indent` spaces. No trailing comma.
+fn build_json_chain(keys: &[&str], leaf_value: &str, indent: usize) -> String {
+    let pad = " ".repeat(indent);
+    if keys.len() == 1 {
+        format!("{pad}\"{}\": {leaf_value}", keys[0])
+    } else {
+        let inner = build_json_chain(&keys[1..], leaf_value, indent + 4);
+        format!("{pad}\"{}\": {{\n{inner}\n{pad}}}", keys[0])
+    }
+}
+
+/// Object spans and the leaf line discovered while scanning a JSON document for
+/// a key path. `ancestor_spans` holds `(open_idx, close_idx, open_indent)` for
+/// each existing ancestor object, outermost first.
+struct JsonLayout {
+    leaf: Option<usize>,
+    ancestor_spans: Vec<(usize, usize, usize)>,
+    root_close: Option<(usize, usize)>,
+}
+
+/// Walk a pretty-printed JSON document tracking object nesting, recording where
+/// the target's ancestor objects and leaf live. Returns an error if an ancestor
+/// on the path is present but not a descendable multiline object (inline form),
+/// which we decline to edit rather than risk duplicating a key.
+fn scan_json_layout(lines: &[String], key_path: &[&str]) -> io::Result<JsonLayout> {
+    let conflict = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "composer.json: config is written inline; not editing automatically",
+        )
+    };
+    let mut expected: Vec<Option<&str>> = Vec::with_capacity(key_path.len());
+    expected.push(None);
+    for k in &key_path[..key_path.len() - 1] {
+        expected.push(Some(*k));
+    }
+    let leaf = key_path[key_path.len() - 1];
+
+    let braces = |s: &str, c: char| s.chars().filter(|&x| x == c).count();
+    let balanced = |s: &str| braces(s, '{') == braces(s, '}') && braces(s, '[') == braces(s, ']');
+
+    struct Frame {
+        key: Option<String>,
+        open_idx: usize,
+        open_indent: usize,
+        is_ancestor: bool,
+    }
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut root_close: Option<(usize, usize)> = None;
+    let mut leaf_idx: Option<usize> = None;
+
+    for (idx, raw) in lines.iter().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        if line.starts_with('}') || line.starts_with(']') {
+            if let Some(fr) = stack.pop() {
+                if fr.is_ancestor {
+                    spans.push((fr.open_idx, idx, fr.open_indent));
+                }
+                if fr.key.is_none() && stack.is_empty() {
+                    root_close = Some((idx, 0));
+                }
+            }
+            continue;
+        }
+        let indent = raw.len() - raw.trim_start().len();
+        let parsed = line
+            .strip_prefix('"')
+            .and_then(|r| r.split_once('"'))
+            .and_then(|(k, after)| after.trim_start().strip_prefix(':').map(|v| (k, v.trim())));
+        if let Some((key, value)) = parsed {
+            let pos = stack.len();
+            let prefix_ok = pos <= expected.len()
+                && stack
+                    .iter()
+                    .zip(expected.iter())
+                    .all(|(f, e)| f.key.as_deref() == *e);
+            let opens_obj = value.starts_with('{') && !balanced(value);
+            let opens_arr = value.starts_with('[') && !balanced(value);
+            if prefix_ok && pos < expected.len() && expected[pos] == Some(key) {
+                // An ancestor on the target path.
+                if opens_obj {
+                    stack.push(Frame {
+                        key: Some(key.to_string()),
+                        open_idx: idx,
+                        open_indent: indent,
+                        is_ancestor: true,
+                    });
+                } else {
+                    return Err(conflict());
+                }
+                continue;
+            }
+            if prefix_ok && pos == expected.len() && key == leaf {
+                // The leaf itself.
+                if opens_obj {
+                    return Err(conflict());
+                }
+                leaf_idx = Some(idx);
+                continue;
+            }
+            // A non-target key: descend into its object/array so close brackets
+            // stay balanced, but never mark it as an ancestor.
+            if opens_obj || opens_arr {
+                stack.push(Frame {
+                    key: if opens_obj { Some(key.to_string()) } else { None },
+                    open_idx: idx,
+                    open_indent: indent,
+                    is_ancestor: false,
+                });
+            }
+            continue;
+        }
+        if (line.starts_with('{') || line.starts_with('[')) && !balanced(line) {
+            stack.push(Frame {
+                key: None,
+                open_idx: idx,
+                open_indent: indent,
+                is_ancestor: false,
+            });
+        }
+    }
+
+    spans.sort_by_key(|(open, _, _)| *open);
+    Ok(JsonLayout {
+        leaf: leaf_idx,
+        ancestor_spans: spans,
+        root_close,
+    })
+}
+
+/// Create parent directories as needed and atomically write JSON output.
+fn write_json(path: &Path, output: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    atomic_write(path, output)
 }
 
 /// Fix `cooldown.default-days` in a dependabot.yml file.
@@ -1079,6 +1310,96 @@ mod tests {
         assert!(content.contains("{"));
         assert!(content.contains("\"minimumReleaseAge\": \"7 days\""));
         assert!(content.contains("}"));
+    }
+
+    // ── Composer nested-JSON fix tests ──────────────────────────────────
+
+    use crate::manager::config::read_json_nested_value;
+    const COOLDOWN_PATH: &[&str] = &["config", "minimum-release-age", "minimum-age"];
+
+    #[test]
+    fn composer_fix_creates_skeleton_when_file_absent() {
+        let f = tmp_file("");
+        apply_composer_json_fix(f.path(), COOLDOWN_PATH, "7 days", true).unwrap();
+        assert_eq!(
+            read_json_nested_value(f.path(), COOLDOWN_PATH),
+            Some("7 days".to_string())
+        );
+    }
+
+    #[test]
+    fn composer_fix_adds_config_block_preserving_siblings() {
+        let f = tmp_file("{\n    \"name\": \"vendor/app\",\n    \"require\": {\n        \"php\": \">=8.2\"\n    }\n}\n");
+        apply_composer_json_fix(f.path(), COOLDOWN_PATH, "7 days", true).unwrap();
+        let content = f.read();
+        assert!(content.contains("\"name\": \"vendor/app\""));
+        assert!(content.contains("\"php\": \">=8.2\""));
+        assert_eq!(
+            read_json_nested_value(f.path(), COOLDOWN_PATH),
+            Some("7 days".to_string())
+        );
+    }
+
+    #[test]
+    fn composer_fix_inserts_into_existing_config() {
+        let f = tmp_file("{\n    \"config\": {\n        \"sort-packages\": true\n    }\n}\n");
+        apply_composer_json_fix(f.path(), COOLDOWN_PATH, "7 days", true).unwrap();
+        let content = f.read();
+        assert!(content.contains("\"sort-packages\": true"));
+        assert_eq!(
+            read_json_nested_value(f.path(), COOLDOWN_PATH),
+            Some("7 days".to_string())
+        );
+    }
+
+    #[test]
+    fn composer_fix_replaces_existing_leaf() {
+        let f = tmp_file(
+            "{\n    \"config\": {\n        \"minimum-release-age\": {\n            \"minimum-age\": \"14 days\"\n        }\n    }\n}\n",
+        );
+        apply_composer_json_fix(f.path(), COOLDOWN_PATH, "7 days", true).unwrap();
+        let content = f.read();
+        assert!(!content.contains("14 days"));
+        assert_eq!(
+            read_json_nested_value(f.path(), COOLDOWN_PATH),
+            Some("7 days".to_string())
+        );
+    }
+
+    #[test]
+    fn composer_fix_writes_boolean_unquoted() {
+        let plugins: &[&str] = &["config", "allow-plugins"];
+        let f = tmp_file("{\n    \"config\": {\n        \"allow-plugins\": true\n    }\n}\n");
+        apply_composer_json_fix(f.path(), plugins, "false", false).unwrap();
+        let content = f.read();
+        assert!(content.contains("\"allow-plugins\": false"));
+        assert!(!content.contains("\"false\""));
+        assert_eq!(
+            read_json_nested_value(f.path(), plugins),
+            Some("false".to_string())
+        );
+    }
+
+    #[test]
+    fn composer_fix_declines_inline_config_object() {
+        let f = tmp_file("{\n    \"config\": {}\n}\n");
+        assert!(apply_composer_json_fix(f.path(), COOLDOWN_PATH, "7 days", true).is_err());
+    }
+
+    #[test]
+    fn apply_fix_composer_cooldown_dispatch() {
+        let f = tmp_file("{\n    \"name\": \"vendor/app\"\n}\n");
+        let rec = Recommendation {
+            key: "minimum-release-age.minimum-age".into(),
+            description: "test".into(),
+            expected: "7 days".into(),
+            status: crate::manager::CheckStatus::Missing,
+        };
+        apply_fix(ManagerKind::Composer, f.path(), &rec).unwrap();
+        assert_eq!(
+            read_json_nested_value(f.path(), COOLDOWN_PATH),
+            Some("7 days".to_string())
+        );
     }
 
     #[test]

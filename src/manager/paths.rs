@@ -157,6 +157,34 @@ pub fn user_config_candidates(
                 (vec![current], 0)
             }
         },
+        // Composer's global `config.json` lives in $COMPOSER_HOME. Resolution
+        // (mirroring Composer's own Factory::getHomeDir):
+        //   - $COMPOSER_HOME, when set, wins on every OS;
+        //   - Windows: %APPDATA%\Composer;
+        //   - Unix: the legacy ~/.composer if it exists, else
+        //     $XDG_CONFIG_HOME/composer (or ~/.config/composer).
+        ManagerKind::Composer => {
+            let base = if let Some(ch) =
+                env::var_os("COMPOSER_HOME").filter(|v| !v.is_empty())
+            {
+                PathBuf::from(ch)
+            } else {
+                match os {
+                    TargetOs::Windows => appdata.join("Composer"),
+                    TargetOs::MacOs | TargetOs::Linux => {
+                        let legacy = home.join(".composer");
+                        if legacy.is_dir() {
+                            legacy
+                        } else if let Some(xdg) = xdg_config_home() {
+                            xdg.join("composer")
+                        } else {
+                            home.join(".config/composer")
+                        }
+                    }
+                }
+            };
+            (vec![base.join("config.json")], 0)
+        }
     }
 }
 

@@ -6,6 +6,7 @@
 
 pub mod aube;
 pub mod bun;
+pub mod composer;
 pub mod config;
 pub mod date;
 pub mod dependabot;
@@ -157,6 +158,7 @@ fn scan_kind(kind: ManagerKind, path: &std::path::Path, version: &str) -> Vec<Re
         ManagerKind::Poetry => poetry::scan(path, version),
         ManagerKind::Aube => aube::scan(path),
         ManagerKind::Yarn => yarn::scan(path, version),
+        ManagerKind::Composer => composer::scan(path, version),
         ManagerKind::PnpmWorkspace | ManagerKind::Renovate | ManagerKind::Dependabot => {
             unreachable!("repo-level managers are scanned via find_repo_configs")
         }
@@ -2353,6 +2355,12 @@ mod tests {
             ("pip", pip::scan, "26.0", "install.uploaded-prior-to"),
             ("poetry", poetry::scan, "2.3.0", "solver.min-release-age"),
             ("yarn", yarn::scan, "4.9.0", "npmMinimalAgeGate"),
+            (
+                "composer",
+                composer::scan,
+                "2.10.1",
+                "minimum-release-age.minimum-age",
+            ),
             // pnpm global rc (v10) — each gated key one notch below its minimum.
             (
                 "pnpm global",
